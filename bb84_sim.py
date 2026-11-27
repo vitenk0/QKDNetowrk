@@ -7,6 +7,9 @@ Examples
   python bb84_sim.py run --distance 50 --preset snspd --pulses 2e8
   python bb84_sim.py run --distance 5 --mu 0.05 --dead-time 100 --afterpulse 0.03
   python bb84_sim.py sweep --preset gys --max-distance 40 --step 5 --plot gys.png
+  python bb84_sim.py run --distance 80 --decoy                 # vacuum+weak decoy states
+  python bb84_sim.py run --distance 80 --naive --eve pns       # PNS attack vs. naive analysis
+  python bb84_sim.py attack --distance 80                      # side-by-side showcase
 """
 from __future__ import annotations
 
@@ -17,6 +20,7 @@ from dataclasses import replace
 import numpy as np
 
 from qkd import preset, simulate, theory
+from qkd.eve import PNSAttack
 
 
 def build_params(a):
@@ -38,16 +42,37 @@ def build_params(a):
     if a.single_photon: src = replace(src, single_photon=True)
     pr = replace(pr, n_pulses=int(float(a.pulses)), seed=a.seed,
                  error_correction=a.ec, finite_key=a.finite_key)
-    return replace(sp, fiber=f, receiver=rx, source=src, protocol=pr)
+    sp = replace(sp, fiber=f, receiver=rx, source=src, protocol=pr)
+    if getattr(a, "decoy", False):
+        sp = sp.with_decoy(nu=a.nu, probs=decoy_probs(a))
+    if getattr(a, "naive", False):
+        sp = replace(sp, protocol=replace(sp.protocol, security="naive"))
+    return sp
+
+
+def decoy_probs(a):
+    return tuple(float(x) for x in a.decoy_probs.split(","))
+
+
+def make_channel(sp, eve):
+    """None -> honest fiber; 'pns' -> photon-number-splitting Eve tuned to the signal mu."""
+    if eve == "pns":
+        return PNSAttack(sp.fiber, sp.receiver, mu_signal=sp.source.mu)
+    return None
 
 
 def resolve_mu(sp, mu_arg):
     if sp.source.single_photon:
         return sp, None
     if mu_arg == "auto":
-        mu, r = theory.optimal_mu(sp)
+        if sp.protocol.security == "naive":
+            return sp.with_mu(0.1), 0.1  # the "conventional" choice criticised by Lo-Ma-Chen
+        lo = 1e-4
+        if sp.protocol.security == "decoy":
+            lo = 1.05 * min(x for x in sp.source.intensities[1:] if x > 0)  # mu must exceed nu
+        mu, r = theory.optimal_mu(sp, rate_fn=theory.key_rate_for, lo=lo)
         if not math.isfinite(mu):
-            mu = 0.1  # no positive GLLP key anywhere; fall back
+            mu = 0.5 if sp.protocol.security == "decoy" else 0.1  # no positive key anywhere
         return sp.with_mu(mu), mu
     return sp.with_mu(float(mu_arg)), float(mu_arg)
 
@@ -55,28 +80,112 @@ def resolve_mu(sp, mu_arg):
 def cmd_run(a):
     sp = build_params(a)
     sp, mu = resolve_mu(sp, a.mu)
-    if a.mu == "auto" and mu is not None:
-        print(f"[auto] GLLP-optimal mu at {sp.fiber.length_km} km = {mu:.4f}")
-    res = simulate(sp)
-    print(res.summary())
+    res = simulate(sp, make_channel(sp, a.eve))
+    print(res.details() if a.verbose else res.summary())
+
+
+def cmd_attack(a):
+    """Showcase: the PNS attack against three security analyses."""
+    base = build_params(a)
+    scenarios = [
+        ("naive", "naive (assume 1 photon)"),
+        ("gllp", "GLLP (no decoys)"),
+        ("decoy", "decoy (vacuum + weak)"),
+    ]
+    L = base.fiber.length_km
+    print(f"PNS attack showcase | preset '{a.preset}' | {L:g} km | {base.protocol.n_pulses:,} pulses")
+    print()
+    print(f"{'analysis':<24} {'Eve':<4} {'mu':>6} {'gain Q':>10} {'QBER':>6} {'1-photon':>9} "
+          f"{'secret':>8} {'Eve knows':>10}  verdict")
+    print("-" * 112)
+    for sec, label in scenarios:
+        sp = replace(base, protocol=replace(base.protocol, security=sec))
+        if sec == "decoy":
+            sp = sp.with_decoy(nu=a.nu, probs=decoy_probs(a))
+        sp, mu = resolve_mu(sp, a.mu)
+        for eve in (None, "pns"):
+            res = simulate(sp, make_channel(sp, eve))
+            omega = f"{res.omega:.0%}" if res.n_raw_key else "-"
+            known = f"{res.eve_known_raw / max(res.n_raw_key, 1):.0%} raw" if eve else "-"
+            print(f"{label:<24} {'yes' if eve else 'no':<4} {mu:6.3f} {res.gain:10.3e} {res.qber_true:6.2%} "
+                  f"{omega:>9} {res.final_key_length:8,} {known:>10}  {verdict(res, eve)}")
+    print()
+    print("Eve tunes her blocking so Bob's signal gain and QBER look like an honest fiber.")
+    print("'1-photon' = fraction of detections the analysis certifies as single-photon (kept by PA).")
+
+
+def verdict(res, eve, short=False):
+    """Classify a result using the hidden ground truth about Eve."""
+    sec, ell = res.security, res.final_key_length
+    if eve is None:
+        if not ell:
+            return "no key" if short else "no key (out of range)"
+        if sec == "naive":
+            return "unproven" if short else "key OK only because no Eve (unproven)"
+        return "secure"
+    if ell == 0:
+        if sec == "decoy" and res.decoy is not None and res.omega < 0.5 * res.theory.get("omega", 1.0):
+            return "DETECTED" if short else "attack DETECTED: decoys show missing single photons"
+        return "safe, no key" if short else "safe: bound leaves no key"
+    if res.eve_info_final > 0:
+        frac = res.eve_info_final / ell
+        return f"BROKEN {frac:.0%}" if short else f"COMPROMISED: Eve knows >= {frac:.0%} of key"
+    if sec == "naive":
+        return "lucky" if short else "survived by luck: PA happened to remove more than Eve knows"
+    return "safe" if short else "safe: PA removed Eve's info"
+
+
+def describe_setup(sp, a):
+    from qkd.bb84 import SECURITY_LABEL
+    sec = SECURITY_LABEL[sp.protocol.security]
+    if sp.protocol.security == "decoy":
+        probs = "/".join(f"{p:g}" for p in sp.source.probabilities)
+        sec += f" (nu = {a.nu:g} + vacuum, signal/weak/vacuum = {probs})"
+    eve = "PNS Eve" if a.eve == "pns" else "honest fiber"
+    return f"preset '{a.preset}' | {sec} | channel: {eve} | {sp.protocol.n_pulses:,} pulses per point"
 
 
 def cmd_sweep(a):
     a.distance = 0.0
     base = build_params(a)
+    decoy, eve = base.protocol.security == "decoy", a.eve is not None
     dists = np.arange(0.0, a.max_distance + 1e-9, a.step)
-    print(f"{'L[km]':>6} {'mu':>7} {'Q_sim':>10} {'Q_th':>10} {'E_sim':>7} {'E_th':>7} "
-          f"{'R_sim':>10} {'R_gllp':>10} {'R_decoy*':>10} {'bits/s':>10}")
+
+    print("Sweep | " + describe_setup(base, a))
+    print()
+    hdr = f"{'km':>5} {'mu':>6} {'QBER':>6} {'1-photon':>9}"
+    if decoy:
+        hdr += f" {'decoy Y1':>9}"
+    hdr += f" {'secret bits':>12} {'bits/s':>12}"
+    if eve:
+        hdr += f" {'Eve knows':>10}  verdict"
+    print(hdr)
+    print("-" * len(hdr) if not eve else "-" * (len(hdr) + 10))
+
     rows = []
     for L in dists:
         sp = base.with_distance(float(L))
         sp, mu = resolve_mu(sp, a.mu)
-        res = simulate(sp)
+        res = simulate(sp, make_channel(sp, a.eve))
         th = res.theory
         rows.append((L, res.key_rate_per_pulse, th["R_gllp"], th["R_decoy"]))
-        print(f"{L:6.1f} {(mu or 0):7.4f} {res.gain:10.3e} {th['Q']:10.3e} {res.qber_true:7.4f} "
-              f"{th['E']:7.4f} {res.key_rate_per_pulse:10.3e} {th['R_gllp']:10.3e} "
-              f"{th['R_decoy']:10.3e} {res.key_rate_bps:10.2f}")
+        omega = f"{res.omega:.0%}" if res.n_raw_key else "-"
+        line = f"{L:5g} {(mu or 0):6.3f} {res.qber_true:6.2%} {omega:>9}"
+        if decoy:
+            y1 = f"{res.decoy.Y1_L / th['Y1']:.0%}" if res.decoy is not None and th["Y1"] > 0 else "-"
+            line += f" {y1:>9}"
+        line += f" {res.final_key_length:12,} {res.key_rate_bps:12,.0f}"
+        if eve:
+            known = f"{res.eve_known_raw / max(res.n_raw_key, 1):.0%}" if res.n_raw_key else "-"
+            line += f" {known:>10}  {verdict(res, a.eve, short=True)}"
+        print(line)
+
+    print()
+    print("1-photon  = share of detections the security analysis certifies as single-photon (kept by PA)")
+    if decoy:
+        print("decoy Y1  = single-photon yield certified by the decoys, vs. an honest fiber (~100% = no attack)")
+    if eve:
+        print("Eve knows = share of the raw key Eve holds exactly (hidden ground truth)")
 
     if a.plot:
         plot_sweep(base, rows, a)
@@ -104,13 +213,17 @@ def plot_sweep(base, rows, a):
         ax.semilogy(Ls, curve(theory.key_rate_naive), label="Single-photon source (theory)")
     else:
         ax.semilogy(Ls, curve(theory.key_rate_gllp), label="GLLP, no decoy (theory, optimal $\\mu$)")
+        if base.protocol.security == "decoy":
+            ax.semilogy(Ls, curve(theory.key_rate_decoy_vw), label="Vacuum+weak decoy (theory)")
         ax.semilogy(Ls, curve(theory.key_rate_decoy_ideal), "--", label="Ideal decoy states (theory, target)")
     sim = np.array([(L, r) for L, r, *_ in rows if r > 0])
     if len(sim):
-        ax.semilogy(sim[:, 0], sim[:, 1], "o", color="k", label="Monte Carlo (Cascade + PA)")
+        ax.semilogy(sim[:, 0], sim[:, 1], "o", color="k", label="Monte Carlo (Cascade + PA)" + (", PNS Eve on the line" if a.eve else ""))
     ax.set_xlabel("Fiber length [km]")
     ax.set_ylabel("Secure key rate [bits/pulse]")
-    ax.set_title(f"BB84 over lossy fiber - preset '{a.preset}'")
+    from qkd.bb84 import SECURITY_LABEL
+    ax.set_title(f"BB84 over lossy fiber - preset '{a.preset}', {SECURITY_LABEL[base.protocol.security]}"
+                 + (" - PNS Eve" if a.eve else ""))
     ax.grid(True, which="both", alpha=0.3)
     ax.legend()
     fig.tight_layout()
@@ -124,7 +237,8 @@ def main():
 
     def common(p):
         p.add_argument("--preset", default="gys", choices=["gys", "ingaas", "snspd"])
-        p.add_argument("--mu", default="auto", help="signal mean photon number, or 'auto' (GLLP optimum)")
+        p.add_argument("--mu", default="auto",
+                       help="signal mean photon number, or 'auto' (optimum for the chosen analysis)")
         p.add_argument("--pulses", default="5e7", help="number of pulses Alice sends")
         p.add_argument("--seed", type=int, default=None)
         p.add_argument("--alpha", type=float, help="fiber attenuation [dB/km]")
@@ -142,10 +256,21 @@ def main():
         p.add_argument("--single-photon", action="store_true", help="ideal single-photon source")
         p.add_argument("--ec", default="cascade", choices=["cascade", "shannon"])
         p.add_argument("--finite-key", action="store_true", help="Hoeffding correction on QBER")
+        p.add_argument("--verbose", "-v", action="store_true", help="full stage-by-stage breakdown")
+        p.add_argument("--nu", type=float, default=0.1, help="weak decoy intensity")
+        p.add_argument("--decoy-probs", default="0.8,0.1,0.1",
+                       help="probabilities of signal,weak,vacuum pulses")
+
+    def security(p):
+        p.add_argument("--decoy", action="store_true", help="add vacuum+weak decoy states (decoy analysis)")
+        p.add_argument("--naive", action="store_true",
+                       help="INSECURE analysis that ignores multi-photon pulses (for attack demos)")
+        p.add_argument("--eve", choices=["pns"], default=None, help="insert an eavesdropper")
 
     r = sub.add_parser("run", help="simulate one link")
     r.add_argument("--distance", type=float, default=10.0, help="fiber length [km]")
     common(r)
+    security(r)
     r.set_defaults(func=cmd_run)
 
     s = sub.add_parser("sweep", help="key rate vs distance")
@@ -153,6 +278,12 @@ def main():
     s.add_argument("--step", type=float, default=5.0)
     s.add_argument("--plot", default=None, help="save a PNG of the sweep")
     common(s)
+    security(s)
+
+    t = sub.add_parser("attack", help="showcase the PNS attack against naive / GLLP / decoy analyses")
+    t.add_argument("--distance", type=float, default=80.0, help="fiber length [km]")
+    common(t)
+    t.set_defaults(func=cmd_attack)
     s.set_defaults(func=cmd_sweep)
 
     a = ap.parse_args()

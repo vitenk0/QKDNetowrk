@@ -7,7 +7,11 @@ Detector model (per detector, per gate):
   * dark counts: independent Bernoulli(p_dark),
   * optical misalignment: in the matching basis a photon goes to the wrong
     detector with probability e_d; in the wrong basis it goes 50/50,
-  * dead time: after any click the detector ignores the next D gates,
+  * dead time: after a click the detector ignores the next D gates.  In
+    "global" mode (default, standard countermeasure to dead-time attacks)
+    ALL detectors are disabled together, so Bob knows exactly which gates he
+    was blind for and discards them; in "per_detector" mode each detector
+    recovers independently,
   * afterpulsing: a click triggers a spurious click after the dead time
     with probability p_ap (geometrically distributed delay).
 
@@ -50,9 +54,14 @@ class Receiver:
         self.rng = rng
         self.n_det = params.n_detectors
         self.eta = params.total_efficiency()
-        # State carried across batches (dead time / afterpulse memory).
-        self._last_click = [_NEG_INF] * self.n_det
-        self._pending_ap: list[list[int]] = [[] for _ in range(self.n_det)]
+        if params.dead_time_mode not in ("global", "per_detector"):
+            raise ValueError("dead_time_mode must be 'global' or 'per_detector'")
+        self.global_dead_time = params.dead_time_mode == "global"
+        # State carried across batches (dead time / afterpulse memory):
+        # one shared state in global mode, one per detector otherwise.
+        n_states = 1 if self.global_dead_time else self.n_det
+        self._states = [_DetState() for _ in range(n_states)]
+        self.blind_gates = 0  # gates during which Bob was (globally) dead
 
     # ------------------------------------------------------------------
     def detect(self, ch: ChannelOutput, gate_offset: int) -> Detections:
@@ -84,22 +93,29 @@ class Receiver:
             counts[rows, 2 * s + pbit] += mc
             counts[rows, 2 * s + 1 - pbit] += ms - mc
 
-        # --- per-detector click candidates, then dead time / afterpulsing ---
-        gate_list, det_list, cause_list = [], [], []
+        # --- click candidates (photons + dark counts) for every detector ---
+        cg, cd, cc = [], [], []
         for d in range(self.n_det):
             photon_gates = hit[counts[:, d] > 0]
             k = rng.binomial(N, p.dark_count_prob) if p.dark_count_prob > 0 else 0
             dark_gates = np.unique(rng.integers(0, N, k)) if k else np.empty(0, np.int64)
             cand = np.union1d(photon_gates, dark_gates).astype(np.int64)
-            cause = np.where(np.isin(cand, photon_gates), CAUSE_PHOTON, CAUSE_DARK).astype(np.int8)
-            g, c = self._apply_dynamics(d, cand, cause, gate_offset, N)
-            gate_list.append(g)
-            det_list.append(np.full(len(g), d, dtype=np.int8))
-            cause_list.append(c)
+            cg.append(cand)
+            cd.append(np.full(len(cand), d, dtype=np.int8))
+            cc.append(np.where(np.isin(cand, photon_gates), CAUSE_PHOTON, CAUSE_DARK).astype(np.int8))
 
-        all_g = np.concatenate(gate_list)
-        all_d = np.concatenate(det_list)
-        all_c = np.concatenate(cause_list)
+        # --- dead time / afterpulsing ---
+        if self.global_dead_time:
+            all_g, all_d, all_c = self._apply_dynamics(
+                self._states[0], np.concatenate(cg), np.concatenate(cd), np.concatenate(cc),
+                gate_offset, N)
+        else:
+            outs = [self._apply_dynamics(self._states[d], cg[d], cd[d], cc[d], gate_offset, N)
+                    for d in range(self.n_det)]
+            all_g = np.concatenate([o[0] for o in outs])
+            all_d = np.concatenate([o[1] for o in outs])
+            all_c = np.concatenate([o[2] for o in outs])
+
         ev, inv = np.unique(all_g, return_inverse=True)
         n_ev = len(ev)
         clicks = np.zeros((n_ev, self.n_det), dtype=bool)
@@ -130,46 +146,59 @@ class Receiver:
         )
 
     # ------------------------------------------------------------------
-    def _apply_dynamics(self, d, cand, cause, offset, N):
-        """Apply dead time and afterpulsing to one detector's click candidates.
+    def _apply_dynamics(self, st, g, d, c, offset, N):
+        """Apply dead time and afterpulsing to a stream of click candidates.
 
-        Sequential by nature, but only touches gates that actually click, so
-        the Python loop is over a sparse set.
+        ``st`` is the recovery state of one detector (per_detector mode) or of
+        the whole receiver (global mode).  Sequential by nature, but only
+        touches gates that actually click, so the Python loop is sparse.
         """
         p = self.p
-        pending = self._pending_ap[d]
-        if p.dead_time_gates <= 0 and p.afterpulse_prob <= 0 and not pending:
-            return cand, cause
-
-        rng = self.rng
         dead = int(p.dead_time_gates)
         pap = float(p.afterpulse_prob)
+        if dead <= 0 and pap <= 0 and not st.pending:
+            return g, d, c
+
+        rng = self.rng
         p_geo = 1.0 / max(p.afterpulse_mean_delay_gates, 1.0)
         end = offset + N
-        cg = (cand + offset).tolist()
-        cc = cause.tolist()
-        last = self._last_click[d]
-        out_g, out_c = [], []
+        order = np.lexsort((d, g))
+        cg = (g[order] + offset).tolist()
+        cd = d[order].tolist()
+        cc = c[order].tolist()
+        pending = st.pending  # heap of (gate, detector)
+        out_g, out_d, out_c = [], [], []
         i, nc = 0, len(cg)
         while True:
             nxt_c = cg[i] if i < nc else _POS_INF
-            nxt_a = pending[0] if pending and pending[0] < end else _POS_INF
-            if nxt_c == _POS_INF and nxt_a == _POS_INF:
+            nxt_a = pending[0][0] if pending and pending[0][0] < end else _POS_INF
+            gate = min(nxt_c, nxt_a)
+            if gate == _POS_INF:
                 break
-            if nxt_a < nxt_c:
-                g, c = heapq.heappop(pending), CAUSE_AFTERPULSE
-            else:
-                g, c = nxt_c, cc[i]
+            clicks = {}
+            while i < nc and cg[i] == gate:
+                clicks.setdefault(cd[i], cc[i])
                 i += 1
-                if nxt_a == nxt_c:
-                    heapq.heappop(pending)  # afterpulse coincides with a real click
-            if g - last <= dead:
-                continue  # detector still recovering
-            out_g.append(g)
-            out_c.append(c)
-            last = g
-            if pap > 0 and rng.random() < pap:
-                heapq.heappush(pending, g + dead + int(rng.geometric(p_geo)))
-        self._last_click[d] = last
+            while pending and pending[0][0] == gate:
+                clicks.setdefault(heapq.heappop(pending)[1], CAUSE_AFTERPULSE)
+            if gate - st.last <= dead:
+                continue  # still recovering from the previous click
+            # Accepted click(s): start a new dead-time window.
+            if self.global_dead_time and dead > 0:
+                self.blind_gates += dead  # trimmed to the run length by the caller
+            st.last = gate
+            for det, cause in clicks.items():
+                out_g.append(gate); out_d.append(det); out_c.append(cause)
+                if pap > 0 and rng.random() < pap:
+                    heapq.heappush(pending, (gate + dead + int(rng.geometric(p_geo)), det))
         return (np.asarray(out_g, dtype=np.int64) - offset,
+                np.asarray(out_d, dtype=np.int8),
                 np.asarray(out_c, dtype=np.int8))
+
+
+class _DetState:
+    __slots__ = ("last", "pending")
+
+    def __init__(self):
+        self.last = _NEG_INF
+        self.pending: list[tuple[int, int]] = []

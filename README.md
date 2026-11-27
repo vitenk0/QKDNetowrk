@@ -21,6 +21,9 @@ Other things to try:
 python bb84_sim.py run --distance 50 --preset snspd       # better detectors
 python bb84_sim.py run --distance 30 --pulses 2e8         # more pulses, for long distances
 python bb84_sim.py sweep --max-distance 30 --plot out.png # key rate vs distance, as a graph
+python bb84_sim.py run --distance 80 --decoy             # add decoy states
+python bb84_sim.py run --distance 80 --naive --eve pns   # Eve's PNS attack vs. a naive analysis
+python bb84_sim.py attack --distance 80                  # PNS attack showcase (6 scenarios)
 python bb84_sim.py run -h                                 # list every option
 python tests/test_bb84.py                                 # sanity tests
 ```
@@ -72,56 +75,25 @@ You only need `numpy` and `matplotlib`.
 ## 3. Reading the output
 
 ```
- Detections    : 22,500   gain Q = 4.5000e-04   (theory 4.4921e-04)
+BB84 | 10 km fiber (2.1 dB loss) | mu = 0.0161 | 50,000,000 pulses
+  QBER        3.81%
+  Raw key     10,219 bits
+  Secret key  2,269 bits  (keys match)
+  Key rate    90.8 bits/s  (4.54e-05 bits/pulse, theory 5.55e-05)
 ```
-How many pulses made Bob click. **Gain Q** = clicks per pulse sent. The theory
-value is a sanity check, and the two should be close.
 
-```
-   double clicks 0, dark-only 90, afterpulse 0
-   from multi-photon pulses (hidden): 309 (1.4%)
-```
-Where the clicks came from. The "hidden" line is something only the simulator
-knows. It shows how many detections came from pulses that Eve could have
-attacked.
+* **QBER**: the error rate between Alice's and Bob's bits. Above ~11%, no key
+  is possible.
+* **Raw key**: the bits left after sifting and error sampling, before any
+  clean-up.
+* **Secret key**: what's left after error correction and privacy
+  amplification. This is the real output.
+* **Key rate**: secret bits per second. The simulation should land a little
+  below the theory value because of fixed overheads in a short run.
 
-```
- Sifted        : 11,355   sample 1,136   raw key 10,219
-```
-About half the clicks survive sifting (where the bases matched). About 10% of
-those are revealed publicly to estimate errors and then thrown away. The rest
-is the **raw key**.
-
-```
- QBER          : est 0.0282   true 0.0381   (theory 0.0348)
-```
-**Quantum bit error rate**: the fraction of raw-key bits where Alice and Bob
-disagree. "est" comes from the public sample. "true" is the actual value, which
-only the simulator knows. Above ~11% no key is possible.
-
-```
- Cascade       : leaked 2,705 bits, f_EC = 1.134, residual errors 0, verified=True
-```
-Error correction. Fixing the errors means revealing some information publicly
-("leaked"). **f_EC** is how wasteful that was compared to the theoretical
-minimum, where 1.0 is perfect and ~1.1–1.2 is typical.
-
-```
- Privacy amp.  : Delta_multi <= 0.286, e1 <= 0.0533
-```
-The security bookkeeping. **Delta** is the worst-case fraction of the key that
-came from multi-photon pulses, which Eve may know completely. **e1** is the
-error-rate bound used to estimate how much Eve might know about the rest.
-
-```
- Final key     : 2,269 bits   keys match = True
- Key rate      : 4.5380e-05 bits/pulse  = 90.76 bits/s
-   theory GLLP : 5.5543e-05 bits/pulse (asymptotic)
-   ideal decoy : 1.1446e-04 bits/pulse (asymptotic target)
-```
-The result. **GLLP** is the theoretical rate for this setup, and the
-simulation lands a bit below it because of fixed overheads in a short run.
-**Ideal decoy** is what decoy states should get you, which is the next step.
+Add `--verbose` (or `-v`) to see the full stage-by-stage breakdown: where the
+clicks came from, the Cascade leakage, the security bounds, and the
+ideal-decoy target.
 
 ---
 
@@ -138,6 +110,10 @@ simulation lands a bit below it because of fixed overheads in a short run.
 | `--dark` | dark count probability per gate | lower = more distance |
 | `--ed` | misalignment error | adds directly to the QBER |
 | `--dead-time`, `--afterpulse` | detector recovery effects | matter at short distance or high click rates |
+| `--decoy` | add vacuum + weak decoy states | about 3.5× the range of no-decoy GLLP |
+| `--nu`, `--decoy-probs` | weak decoy intensity (default 0.1); signal/weak/vacuum mix (default 0.8,0.1,0.1) | |
+| `--naive` | INSECURE analysis that treats every pulse as a single photon | for attack demos only |
+| `--eve pns` | put the photon-number-splitting eavesdropper on the line | |
 
 If you see `Final key: 0 bits`, the distance is either beyond the maximum or
 too few pulses were sent. Try `--pulses 2e8`.
@@ -151,7 +127,9 @@ too few pulses were sent. Try `--pulses 2e8`.
 | `bb84_sim.py` | The command-line program you run. It parses flags, runs the simulation, prints results, and makes plots. |
 | `qkd/params.py` | **All the settings** live here, grouped as Source, Fiber, Receiver and Protocol. The hardware presets are at the bottom. |
 | `qkd/source.py` | Alice: random bits, random bases, and a random photon number per pulse. |
-| `qkd/channel.py` | The fiber: randomly drops photons based on loss. **Eve will go here.** |
+| `qkd/channel.py` | The fiber: randomly drops photons based on loss. |
+| `qkd/eve.py` | Eve's photon-number-splitting attack, which replaces the fiber. |
+| `qkd/decoy.py` | Decoy-state bounds on single-photon yield and error rate. |
 | `qkd/receiver.py` | Bob: picks a basis, works out which detectors click, and adds dark counts, dead time and afterpulses. |
 | `qkd/bb84.py` | Runs the whole thing: quantum phase → sifting → QBER → Cascade → verify → privacy amp. Produces the printed summary. |
 | `qkd/postprocessing.py` | The classical algorithms: Cascade error correction and Toeplitz hashing. |
@@ -160,16 +138,49 @@ too few pulses were sent. Try `--pulses 2e8`.
 
 ---
 
-## 6. What's next
+## 6. Decoy states and Eve's PNS attack
 
-* **Decoy states.** Alice randomly mixes in pulses with different μ values.
-  Comparing click rates across intensities lets her detect a PNS attack and
-  tighten the security bound, which roughly triples the reachable distance.
-  The source already supports multiple intensities (`SourceParams.intensities`).
-* **Eve's PNS attack.** Add a new class in `qkd/channel.py` that replaces the
-  fiber: it keeps one photon from each multi-photon pulse and blocks
-  single-photon pulses. Plug it in with `BB84Simulation(params, channel=Eve(...))`.
+**The attack (`--eve pns`).** Eve measures how many photons are in each pulse
+without disturbing the encoding. From every multi-photon pulse she keeps one
+photon and sends the rest to Bob over a *lossless* line. She blocks
+single-photon pulses, because she can't split them. She tunes the blocking so
+that Bob's gain and QBER look exactly like an honest fiber. After the bases are
+announced, she measures her photons and knows those bits perfectly, without
+causing a single error.
+
+**Defense 1, GLLP (default).** Assume the worst: every multi-photon pulse Alice
+sent was detected and is known to Eve. Privacy amplification removes that
+fraction. This is secure, but at long distance almost every detection *could*
+be multi-photon, so the key drops to zero at about 40 km (GYS hardware).
+
+**Defense 2, decoy states (`--decoy`).** Alice randomly sends some pulses at
+other intensities: a weak decoy (ν = 0.1) and vacuum. Eve sees only the photon
+count, so she can't tell decoys from signals. Her blocking is tuned for the
+signal intensity, which makes the decoy gains come out wrong. From the gains
+measured at each intensity, Alice and Bob bound the single-photon yield Y1 and
+error rate e1, using the vacuum + weak formulas from Ma, Qi, Zhao & Lo (2005).
+With no Eve, this certifies about 60% of detections as single-photon and the
+range reaches about 140 km. Under a full PNS attack the certified fraction
+drops to 0, so no key is produced and Eve gets nothing.
+
+**Showcase.** `python bb84_sim.py attack --distance 80` prints:
+
+| Analysis | With Eve | What happens |
+|---|---|---|
+| naive | yes | Same gain and QBER as without Eve, but Eve knows ~100% of the "secret" key |
+| GLLP | yes | No key at 80 km, so nothing leaks |
+| decoy | no | Secure key, ~60% certified single-photon |
+| decoy | yes | Attack detected: the decoy gains show the missing single photons, so no key |
+
+At short distance (`--distance 20`), Eve can only attack part of the traffic.
+The decoy analysis certifies fewer single photons, and privacy amplification
+shrinks the key to match.
+
+The "Eve knows" numbers are hidden ground truth: Alice and Bob never see them.
+They're there so you can check that each security analysis really protects the
+key.
 
 **References:** Gobby, Yuan & Shields, APL 84, 3762 (2004) for the `gys`
-hardware numbers. Ma, Qi, Zhao & Lo, PRA 72, 012326 (2005) for the key-rate
-formulas.
+hardware numbers. Lo, Ma & Chen, PRL 94, 230504 (2005) for the key-rate formulas.
+Ma, Qi, Zhao & Lo, PRA 72, 012326 (2005) for the vacuum + weak decoy bounds.
+Brassard, Lütkenhaus, Mor & Sanders, PRL 85, 1330 (2000) for the PNS attack.

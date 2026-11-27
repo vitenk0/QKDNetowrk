@@ -29,6 +29,7 @@ class ChannelOutput:
     n_photons: np.ndarray  # int32, photons reaching Bob
     bases: np.ndarray      # uint8, state basis of those photons
     bits: np.ndarray       # uint8, state bit value of those photons
+    eve_copy: np.ndarray | None = None  # bool, Eve holds a photon in Alice's state (PNS)
 
 
 class Channel(ABC):

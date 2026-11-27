@@ -72,6 +72,8 @@ class ReceiverParams:
     dark_count_prob: float = 8.5e-7        # per detector, per gate
     misalignment_error: float = 0.033      # e_d: prob. a photon hits the wrong detector in the matching basis
     dead_time_gates: int = 0               # gates a detector is blind after a click (0 = disabled)
+    dead_time_mode: str = "global"         # "global": all detectors blind together & blind gates discarded
+                                           # "per_detector": detectors recover independently (attackable)
     afterpulse_prob: float = 0.0           # prob. a click triggers a later spurious click
     afterpulse_mean_delay_gates: float = 1.0  # mean delay (after dead time) of an afterpulse
     basis_choice: str = "active"           # "active" (modulator, 2 detectors) or "passive" (BS, 4 detectors)
@@ -100,6 +102,10 @@ class ProtocolParams:
     cascade_passes: int = 4
     verification_hash_bits: int = 64       # universal-hash check that EC succeeded
     eps_pa: float = 1e-10                  # privacy-amplification security parameter
+    security: str = "gllp"                 # privacy-amplification analysis:
+                                           #   "gllp"  - no decoys, all multi-photon pulses assumed tagged (Eq. 12)
+                                           #   "decoy" - vacuum+weak decoy-state bounds on Y1, e1
+                                           #   "naive" - INSECURE: pretends every pulse is a single photon
     finite_key: bool = False               # add Hoeffding correction to the estimated QBER
     eps_pe: float = 1e-10                  # parameter-estimation failure probability (finite_key)
     chunk_size: int = 2_000_000            # pulses simulated per vectorised batch
@@ -120,6 +126,11 @@ class SystemParams:
         ints = list(self.source.intensities)
         ints[0] = mu
         return replace(self, source=replace(self.source, intensities=tuple(ints)))
+
+    def with_decoy(self, nu: float = 0.1, probs: Sequence[float] = (0.8, 0.1, 0.1)) -> "SystemParams":
+        """Vacuum + weak decoy protocol: intensities (mu, nu, 0), security = 'decoy'."""
+        src = replace(self.source, intensities=(self.source.mu, nu, 0.0), probabilities=tuple(probs))
+        return replace(self, source=src, protocol=replace(self.protocol, security="decoy"))
 
     def channel_efficiency(self) -> float:
         """eta: overall prob. that an emitted photon produces a detection."""
